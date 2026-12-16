@@ -130,6 +130,19 @@ class BitrateUnitTest(unittest.TestCase):
         self.assertIn("-color_trc", cmd)
         self.assertIn("smpte2084", cmd)
 
+    def test_version_and_module_entrypoint(self):
+        from grainbench import __version__
+        env = dict(os.environ, PYTHONPATH=ROOT)
+        for mod, name in (("grainbench", "grainbench"),
+                          ("grainbench.bench", "grainbench"),
+                          ("grainbench.cmafcheck", "cmafcheck")):
+            with self.subTest(mod=mod):
+                proc = subprocess.run(
+                    [sys.executable, "-m", mod, "--version"],
+                    cwd=ROOT, capture_output=True, text=True, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), f"{name} {__version__}")
+
 
 @unittest.skipUnless(have_svtav1(), SKIP_MSG)
 class FeaturesEncodeTest(unittest.TestCase):

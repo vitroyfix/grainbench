@@ -22,6 +22,11 @@ import subprocess
 import sys
 from fractions import Fraction
 
+try:
+    from grainbench import __version__
+except ImportError:  # pragma: no cover - run as a loose script
+    __version__ = "unknown"
+
 ENCODER = "libsvtav1"
 PIX_FMT = "yuv420p10le"
 DEFAULT_CRF = 32
@@ -542,6 +547,8 @@ def build_parser():
                "validation error, 130 interrupted.",
     )
     p.add_argument("--input", required=True, help="input video file")
+    p.add_argument("--version", action="version",
+                   version=f"grainbench {__version__}")
     p.add_argument("--output-dir", default=os.environ.get("GRAINBENCH_OUT", "."),
                    help="directory for the two encodes "
                         "(env GRAINBENCH_OUT, default: current directory)")
