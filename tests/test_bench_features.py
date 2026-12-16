@@ -68,6 +68,16 @@ class BitrateUnitTest(unittest.TestCase):
                 with self.assertRaises(bench.UsageError):
                     bench.validate_args(args, (0, 13))
 
+    def test_grain_guidance_help_and_warning(self):
+        help_text = bench.build_parser().format_help()
+        self.assertIn("10-15", help_text)
+        self.assertIn("2D animation", help_text)
+        self.assertEqual(bench.grain_warnings([8, 15]), [])
+        warns = bench.grain_warnings([16, 25])
+        self.assertEqual(len(warns), 2)
+        self.assertIn("noise stacking", warns[0])
+        self.assertIn("waxy faces", warns[0])
+
 
 @unittest.skipUnless(have_svtav1(), SKIP_MSG)
 class FeaturesEncodeTest(unittest.TestCase):
@@ -112,6 +122,20 @@ class FeaturesEncodeTest(unittest.TestCase):
         )
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertIn("Mbps", proc2.stdout)
+
+    def test_high_grain_warns_without_refusing(self):
+        out = os.path.join(self.tmp, "hi_grain")
+        proc = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--grain", "20", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["grain"], 20)
+        self.assertIn("noise stacking", proc.stderr)
+        self.assertIn("waxy faces", proc.stderr)
+        self.assertTrue(any("waxy faces" in w for w in data["warnings"]))
 
 
 if __name__ == "__main__":

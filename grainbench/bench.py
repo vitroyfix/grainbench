@@ -30,6 +30,7 @@ DEFAULT_GRAIN = 8
 DEFAULT_SEGMENT_SECONDS = 4
 CRF_RANGE = (0, 63)
 GRAIN_RANGE = (0, 50)
+GRAIN_WARN_THRESHOLD = 15
 FALLBACK_PRESET_RANGE = (0, 13)
 STDERR_TAIL_LINES = 15
 QUALITY_NOTE = (
@@ -261,6 +262,17 @@ def measure_output(path):
     }
 
 
+def grain_warnings(levels):
+    """Warn (do not refuse) on film-grain levels above GRAIN_WARN_THRESHOLD."""
+    out = []
+    for level in levels:
+        if level > GRAIN_WARN_THRESHOLD:
+            out.append(
+                f"warning: film-grain={level} is above {GRAIN_WARN_THRESHOLD}; "
+                "high levels can cause noise stacking and waxy faces")
+    return out
+
+
 def compare(baseline_bytes, grain_bytes):
     saved = baseline_bytes - grain_bytes
     percent = (saved / baseline_bytes * 100.0) if baseline_bytes else 0.0
@@ -304,7 +316,7 @@ def run_bench(args):
     baseline_info = measure_output(baseline_path)
     grain_info = measure_output(grain_path)
     saved, percent = compare(baseline_info["bytes"], grain_info["bytes"])
-    warnings = []
+    warnings = grain_warnings([args.grain])
     if args.target_mbps is not None:
         for label, info in (("baseline", baseline_info),
                             (f"film-grain={args.grain}", grain_info)):
@@ -370,8 +382,11 @@ def build_parser():
     p.add_argument("--preset", type=int, default=DEFAULT_PRESET,
                    help=f"SVT-AV1 preset; range is read from the installed "
                         f"encoder (default {DEFAULT_PRESET})")
-    p.add_argument("--grain", type=int, default=DEFAULT_GRAIN,
-                   help=f"film-grain level, 0-50 (default {DEFAULT_GRAIN})")
+    p.add_argument(
+        "--grain", type=int, default=DEFAULT_GRAIN,
+        help=f"film-grain level, 0-50 (default {DEFAULT_GRAIN}; "
+             "guidance: ~8 for live action with normal grain, ~10-15 for "
+             "noisier sources, lower for 2D animation; levels >15 warn)")
     p.add_argument("--segment-seconds", type=float,
                    default=DEFAULT_SEGMENT_SECONDS,
                    help=f"target segment length; GOP = fps x this "
