@@ -1,0 +1,13 @@
+# Generated fixtures and media
+fixtures/out/
+*.mp4
+*.mkv
+*.m4s
+*.png
+
+# Python
+__pycache__/
+.venv/
+
+# Local assistant config
+.claude/

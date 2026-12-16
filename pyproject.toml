@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grainbench"
+version = "0.1.0"
+description = "Measure AV1 film grain synthesis savings and verify CMAF/HLS segments"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "peter wangimwa" }]
+dependencies = []
+
+[project.scripts]
+grainbench = "grainbench.bench:main"
+cmafcheck = "grainbench.cmafcheck:main"
+
+[tool.setuptools]
+packages = ["grainbench"]
