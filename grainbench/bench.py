@@ -508,7 +508,8 @@ def print_report(result):
         print(f"\n{'level':<10} {'bytes':>10} {'Mbps':>8} {'saved':>12} {'%':>8}  path")
         base = result["baseline"]
         base_mbps = "n/a" if base["mbps"] is None else f"{base['mbps']:.3f}"
-        print(f"{'baseline':<10} {base['bytes']:>10} {base_mbps:>8} {'-':>12} {'-':>8}  {base['path']}")
+        print(f"{'baseline':<10} {base['bytes']:>10} {base_mbps:>8} "
+              f"{'-':>12} {'-':>8}  {base['path']}")
         for row in result["sweep"]:
             mbps = "n/a" if row["mbps"] is None else f"{row['mbps']:.3f}"
             print(f"{row['grain']:<10} {row['bytes']:>10} {mbps:>8} "
