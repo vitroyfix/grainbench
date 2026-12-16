@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dev linter
-        run: python3 -m pip install --upgrade "ruff>=0.8"
+        run: python3 -m pip install --upgrade "ruff==0.17.7"
       - name: Lint
         run: ruff check .
 
