@@ -7,11 +7,16 @@ compares the output sizes.
 
 Quality is deliberately NOT scored with VMAF: it penalises synthesized grain
 and misleads. Judge quality by visual A/B at matched bitrate.
+
+Exit status: 0 success, 1 runtime failure (missing tool, ffmpeg error),
+2 usage or validation error (including refusing to overwrite), 130 interrupted.
 """
 
 import argparse
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +28,10 @@ DEFAULT_CRF = 32
 DEFAULT_PRESET = 8
 DEFAULT_GRAIN = 8
 DEFAULT_SEGMENT_SECONDS = 4
+CRF_RANGE = (0, 63)
+GRAIN_RANGE = (0, 50)
+FALLBACK_PRESET_RANGE = (0, 13)
+STDERR_TAIL_LINES = 15
 QUALITY_NOTE = (
     "Note: VMAF is not computed because it misleads on grain synthesis. "
     "Judge quality by visual A/B at matched bitrate."
@@ -30,7 +39,18 @@ QUALITY_NOTE = (
 
 
 class BenchError(Exception):
-    """A user-facing error with a clear message."""
+    """A runtime failure with a clear message (exit status 1)."""
+
+
+class UsageError(Exception):
+    """A usage or validation error (exit status 2)."""
+
+
+def stderr_tail(text, lines=STDERR_TAIL_LINES):
+    """Last few meaningful stderr lines; encoder banner noise is dropped."""
+    kept = [ln for ln in text.splitlines()
+            if ln.strip() and not ln.startswith("Svt[info]")]
+    return "\n".join(kept[-lines:])
 
 
 def check_tools():
@@ -50,19 +70,60 @@ def check_tools():
         )
 
 
+def detect_preset_range():
+    """Preset range the installed encoder reports, else the fallback range."""
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-h", f"encoder={ENCODER}"],
+        capture_output=True, text=True, check=False,
+    )
+    match = re.search(r"-preset\b.*\(from (-?\d+) to (-?\d+)\)", proc.stdout)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    return FALLBACK_PRESET_RANGE
+
+
+def check_range(name, value, low, high, source=""):
+    if not low <= value <= high:
+        raise UsageError(f"{name} {value} is outside {low}-{high}{source}")
+
+
+def validate_args(args, preset_range):
+    """Reject out-of-range values with a one-line message."""
+    check_range("--crf", args.crf, *CRF_RANGE)
+    check_range("--preset", args.preset, *preset_range,
+                f" (range reported by the installed {ENCODER})"
+                if preset_range != FALLBACK_PRESET_RANGE else "")
+    check_range("--grain", args.grain, *GRAIN_RANGE)
+    if not (math.isfinite(args.segment_seconds) and args.segment_seconds > 0):
+        raise UsageError(
+            f"--segment-seconds {args.segment_seconds} must be greater than 0")
+
+
+def probe_path(path):
+    """Path form safe to hand to ffmpeg/ffprobe: never starts with '-'."""
+    return path if not path.startswith("-") else os.path.join(".", path)
+
+
 def detect_fps(path):
     """Return the video frame rate of `path` as a Fraction, via ffprobe."""
     proc = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=r_frame_rate", "-of", "json", path],
+         "-show_entries", "stream=r_frame_rate", "-of", "json",
+         "-i", probe_path(path)],
         capture_output=True, text=True, check=False,
     )
     if proc.returncode != 0:
-        raise BenchError(f"ffprobe failed on {path}: {proc.stderr.strip()}")
+        raise BenchError(
+            f"ffprobe failed on {path}: {stderr_tail(proc.stderr)}")
     streams = json.loads(proc.stdout).get("streams", [])
     if not streams:
         raise BenchError(f"no video stream found in {path}")
-    fps = Fraction(streams[0]["r_frame_rate"])
+    try:
+        fps = Fraction(streams[0].get("r_frame_rate", ""))
+    except (ZeroDivisionError, ValueError):
+        raise BenchError(
+            f"could not determine frame rate of {path} "
+            f"(ffprobe reported {streams[0].get('r_frame_rate')!r})")
     if fps <= 0:
         raise BenchError(f"could not determine frame rate of {path}")
     return fps
@@ -74,24 +135,77 @@ def compute_gop(fps, segment_seconds):
 
 
 def build_command(src, dst, crf, preset, gop, grain):
-    """Build the ffmpeg command. grain=None gives the baseline encode."""
+    """Build the ffmpeg command. grain=None gives the baseline encode.
+
+    `scd=0` is kept as harmless: SVT-AV1 does not insert keyframes at scene
+    changes either way; segment alignment comes from the GOP length.
+    """
     params = [f"keyint={gop}", "scd=0"]
     if grain is not None:
         params += [f"film-grain={grain}", "film-grain-denoise=1"]
     return [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", probe_path(src),
         "-map", "0:v:0", "-an",
         "-c:v", ENCODER, "-crf", str(crf), "-preset", str(preset),
         "-g", str(gop), "-pix_fmt", PIX_FMT,
         "-svtav1-params", ":".join(params),
-        dst,
+        "-f", "mp4", probe_path(dst),
     ]
 
 
-def run_encode(cmd):
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise BenchError(f"ffmpeg failed:\n{proc.stderr.strip()}")
+def plan_outputs(args):
+    """All output paths this run will write, as (label, path) pairs."""
+    stem = os.path.splitext(os.path.basename(args.input))[0]
+    return [
+        ("baseline", os.path.join(args.output_dir, f"{stem}.baseline.mp4")),
+        ("grain", os.path.join(args.output_dir, f"{stem}.grain{args.grain}.mp4")),
+    ]
+
+
+def check_outputs(paths, overwrite):
+    """Refuse to overwrite existing outputs unless asked. Checked up front."""
+    seen = set()
+    for path in paths:
+        if path in seen:
+            raise UsageError(f"{path} would be written twice")
+        seen.add(path)
+        if os.path.lexists(path) and not overwrite:
+            raise UsageError(f"{path} exists; use --overwrite to replace it")
+
+
+def partial_name(dst):
+    folder, name = os.path.split(dst)
+    return os.path.join(folder, f".{name}.{os.getpid()}.partial")
+
+
+def encode_to(build, dst, overwrite):
+    """Encode to a temporary name, then move into place only on success.
+
+    A failed or interrupted encode removes its temporary file and never
+    touches an existing good `dst`.
+    """
+    tmp = partial_name(dst)
+    try:
+        proc = subprocess.run(build(tmp), capture_output=True, text=True,
+                              check=False)
+        if proc.returncode != 0:
+            raise BenchError(f"ffmpeg failed:\n{stderr_tail(proc.stderr)}")
+        if overwrite:
+            os.replace(tmp, dst)
+        else:
+            try:
+                os.link(tmp, dst)  # atomic, refuses to clobber
+            except FileExistsError:
+                raise UsageError(f"{dst} exists; use --overwrite to replace it")
+            except OSError:
+                if os.path.lexists(dst):
+                    raise UsageError(
+                        f"{dst} exists; use --overwrite to replace it")
+                os.replace(tmp, dst)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
 
 
 def compare(baseline_bytes, grain_bytes):
@@ -100,23 +214,39 @@ def compare(baseline_bytes, grain_bytes):
     return saved, percent
 
 
+def prepare_output_dir(path):
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise UsageError(f"--output-dir {path} exists and is not a directory")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        raise BenchError(f"cannot create output directory {path}: {exc.strerror}")
+
+
 def run_bench(args):
     check_tools()
+    validate_args(args, detect_preset_range())
     if not os.path.isfile(args.input):
         raise BenchError(f"input not found: {args.input}")
-    os.makedirs(args.output_dir, exist_ok=True)
+    if os.path.exists(args.output_dir) and not os.path.isdir(args.output_dir):
+        raise UsageError(
+            f"--output-dir {args.output_dir} exists and is not a directory")
 
-    stem = os.path.splitext(os.path.basename(args.input))[0]
-    baseline_path = os.path.join(args.output_dir, f"{stem}.baseline.mp4")
-    grain_path = os.path.join(args.output_dir, f"{stem}.grain{args.grain}.mp4")
+    plan = plan_outputs(args)
+    check_outputs([p for _, p in plan], args.overwrite)
+    prepare_output_dir(args.output_dir)
+    baseline_path = plan[0][1]
+    grain_path = plan[1][1]
 
     fps = detect_fps(args.input)
     gop = compute_gop(fps, args.segment_seconds)
 
-    run_encode(build_command(args.input, baseline_path, args.crf,
-                             args.preset, gop, None))
-    run_encode(build_command(args.input, grain_path, args.crf,
-                             args.preset, gop, args.grain))
+    encode_to(lambda out: build_command(args.input, out, args.crf, args.preset,
+                                        gop, None), baseline_path,
+              args.overwrite)
+    encode_to(lambda out: build_command(args.input, out, args.crf, args.preset,
+                                        gop, args.grain), grain_path,
+              args.overwrite)
 
     baseline_bytes = os.path.getsize(baseline_path)
     grain_bytes = os.path.getsize(grain_path)
@@ -140,7 +270,7 @@ def run_bench(args):
 def print_report(result):
     print(f"input:            {result['input']}")
     print(f"fps / GOP:        {result['fps']:.3f} / {result['gop_frames']} frames "
-          f"({result['segment_seconds']} s segments, scd=0)")
+          f"({result['segment_seconds']} s segments)")
     print(f"crf / preset:     {result['crf']} / {result['preset']}")
     print(f"baseline:         {result['baseline']['bytes']} bytes  "
           f"({result['baseline']['path']})")
@@ -157,21 +287,26 @@ def build_parser():
         prog="grainbench",
         description="Measure AV1 film grain synthesis savings with two "
                     "10-bit SVT-AV1 encodes.",
+        epilog="Exit status: 0 success, 1 runtime failure, 2 usage or "
+               "validation error, 130 interrupted.",
     )
     p.add_argument("--input", required=True, help="input video file")
     p.add_argument("--output-dir", default=os.environ.get("GRAINBENCH_OUT", "."),
                    help="directory for the two encodes "
                         "(env GRAINBENCH_OUT, default: current directory)")
     p.add_argument("--crf", type=int, default=DEFAULT_CRF,
-                   help=f"SVT-AV1 CRF (default {DEFAULT_CRF})")
+                   help=f"SVT-AV1 CRF, 0-63 (default {DEFAULT_CRF})")
     p.add_argument("--preset", type=int, default=DEFAULT_PRESET,
-                   help=f"SVT-AV1 preset (default {DEFAULT_PRESET})")
+                   help=f"SVT-AV1 preset; range is read from the installed "
+                        f"encoder (default {DEFAULT_PRESET})")
     p.add_argument("--grain", type=int, default=DEFAULT_GRAIN,
-                   help=f"film-grain level (default {DEFAULT_GRAIN})")
+                   help=f"film-grain level, 0-50 (default {DEFAULT_GRAIN})")
     p.add_argument("--segment-seconds", type=float,
                    default=DEFAULT_SEGMENT_SECONDS,
                    help=f"target segment length; GOP = fps x this "
                         f"(default {DEFAULT_SEGMENT_SECONDS})")
+    p.add_argument("--overwrite", action="store_true",
+                   help="replace existing output files (v0.1.0 always did)")
     p.add_argument("--json", action="store_true",
                    help="print the result as JSON")
     return p
@@ -181,9 +316,15 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         result = run_bench(args)
+    except UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except BenchError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
     if args.json:
         print(json.dumps(result, indent=2))
     else:
