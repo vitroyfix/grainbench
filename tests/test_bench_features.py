@@ -111,6 +111,25 @@ class BitrateUnitTest(unittest.TestCase):
         self.assertLess(cmd.index("-ss"), cmd.index("-i"))
         self.assertGreater(cmd.index("-t"), cmd.index("-i"))
 
+    def test_color_warnings_and_explicit_flags(self):
+        hdr = {
+            "pix_fmt": "yuv420p10le",
+            "color_range": "tv",
+            "color_space": "bt2020nc",
+            "color_primaries": "bt2020",
+            "color_transfer": "smpte2084",
+        }
+        self.assertEqual(bench.color_warnings("baseline", hdr, dict(hdr)), [])
+        dropped = dict(hdr, color_transfer="unknown")
+        warns = bench.color_warnings("baseline", hdr, dropped)
+        self.assertEqual(len(warns), 1)
+        self.assertIn("color_transfer smpte2084 -> unknown", warns[0])
+        cmd = bench.build_command("in.mp4", "out.mp4", 32, 8, 96, None, color=hdr)
+        self.assertIn("-color_primaries", cmd)
+        self.assertIn("bt2020", cmd)
+        self.assertIn("-color_trc", cmd)
+        self.assertIn("smpte2084", cmd)
+
 
 @unittest.skipUnless(have_svtav1(), SKIP_MSG)
 class FeaturesEncodeTest(unittest.TestCase):
@@ -240,6 +259,28 @@ class FeaturesEncodeTest(unittest.TestCase):
         self.assertEqual(data["duration_seconds"], 1.0)
         self.assertAlmostEqual(data["baseline"]["duration_s"], 1.0, delta=0.15)
         self.assertAlmostEqual(data["grain_synthesis"]["duration_s"], 1.0, delta=0.15)
+
+    def test_hdr10_color_metadata_preserved(self):
+        hdr_clip = os.path.join(self.tmp, "hdr.mp4")
+        make_clip(hdr_clip, seconds=1, hdr=True)
+        out = os.path.join(self.tmp, "hdr_out")
+        proc = run_cli(
+            "--input", hdr_clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        expected = {
+            "pix_fmt": "yuv420p10le",
+            "color_range": "tv",
+            "color_space": "bt2020nc",
+            "color_primaries": "bt2020",
+            "color_transfer": "smpte2084",
+        }
+        self.assertEqual(data["input_color"], expected)
+        self.assertEqual(data["baseline"]["color"], expected)
+        self.assertEqual(data["grain_synthesis"]["color"], expected)
+        self.assertEqual(data["warnings"], [])
 
 
 if __name__ == "__main__":

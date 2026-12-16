@@ -34,6 +34,19 @@ GRAIN_RANGE = (0, 50)
 GRAIN_WARN_THRESHOLD = 15
 FALLBACK_PRESET_RANGE = (0, 13)
 STDERR_TAIL_LINES = 15
+COLOR_FIELDS = (
+    "pix_fmt",
+    "color_range",
+    "color_space",
+    "color_primaries",
+    "color_transfer",
+)
+COLOR_FLAG_MAP = (
+    ("color_range", "-color_range"),
+    ("color_space", "-colorspace"),
+    ("color_primaries", "-color_primaries"),
+    ("color_transfer", "-color_trc"),
+)
 QUALITY_NOTE = (
     "Note: VMAF is not computed because it misleads on grain synthesis. "
     "Judge quality by visual A/B at matched bitrate."
@@ -179,7 +192,7 @@ def compute_gop(fps, segment_seconds):
 
 def build_command(src, dst, crf, preset, gop, grain,
                   grain_denoise=DEFAULT_GRAIN_DENOISE,
-                  start=None, duration=None):
+                  start=None, duration=None, color=None):
     """Build the ffmpeg command. grain=None gives the baseline encode.
 
     `scd=0` is kept as harmless: SVT-AV1 does not insert keyframes at scene
@@ -198,6 +211,13 @@ def build_command(src, dst, crf, preset, gop, grain,
         "-map", "0:v:0", "-an",
         "-c:v", ENCODER, "-crf", str(crf), "-preset", str(preset),
         "-g", str(gop), "-pix_fmt", PIX_FMT,
+    ]
+    if color:
+        for field, flag in COLOR_FLAG_MAP:
+            val = color.get(field)
+            if val and val != "unknown":
+                cmd += [flag, val]
+    cmd += [
         "-svtav1-params", ":".join(params),
         "-f", "mp4", probe_path(dst),
     ]
@@ -294,8 +314,47 @@ def compute_mbps(size_bytes, duration_s):
     return size_bytes * 8.0 / duration_s / 1_000_000.0
 
 
+def probe_color(path):
+    """Read pixel format and colour tags for the first video stream."""
+    entries = ",".join(COLOR_FIELDS)
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", f"stream={entries}", "-of", "json",
+         "-i", probe_path(path)],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0:
+        raise BenchError(
+            f"ffprobe failed on {path}: {stderr_tail(proc.stderr)}")
+    streams = json.loads(proc.stdout).get("streams", [])
+    if not streams:
+        raise BenchError(f"no video stream found in {path}")
+    stream = streams[0]
+    return {field: stream.get(field) or "unknown" for field in COLOR_FIELDS}
+
+
+def color_warnings(label, input_color, output_color):
+    """Warn if any colour metadata field on the output differs from input."""
+    diffs = []
+    for field in COLOR_FIELDS:
+        src_val = input_color.get(field, "unknown")
+        dst_val = output_color.get(field, "unknown")
+        if src_val != dst_val:
+            note = (" (expected 10-bit encode)"
+                    if field == "pix_fmt" and dst_val == PIX_FMT else "")
+            diffs.append(f"{field} {src_val} -> {dst_val}{note}")
+    if not diffs:
+        return []
+    return [f"warning: {label} colour metadata differs from input: "
+            + ", ".join(diffs)]
+
+
+def format_color(color):
+    return " / ".join(color.get(field, "unknown") for field in COLOR_FIELDS)
+
+
 def measure_output(path):
-    """Collect byte size, duration and average Mbps for an encoded output."""
+    """Collect byte size, duration, average Mbps and colour metadata."""
     size_bytes = os.path.getsize(path)
     duration_s = probe_duration(path)
     mbps = compute_mbps(size_bytes, duration_s)
@@ -304,6 +363,7 @@ def measure_output(path):
         "bytes": size_bytes,
         "duration_s": round(duration_s, 3) if duration_s is not None else None,
         "mbps": round(mbps, 3) if mbps is not None else None,
+        "color": probe_color(path),
     }
 
 
@@ -349,15 +409,19 @@ def run_bench(args):
     baseline_path = plan[0][1]
 
     fps = detect_fps(args.input)
+    input_color = probe_color(args.input)
     gop = compute_gop(fps, args.segment_seconds)
 
     encode_to(lambda out: build_command(args.input, out, args.crf, args.preset,
                                         gop, None, start=args.start,
-                                        duration=args.duration), baseline_path,
+                                        duration=args.duration,
+                                        color=input_color), baseline_path,
               args.overwrite)
     baseline_info = measure_output(baseline_path)
 
     warnings = grain_warnings(levels)
+    warnings.extend(color_warnings("baseline", input_color,
+                                   baseline_info["color"]))
     if args.target_mbps is not None and baseline_info["mbps"] is not None \
             and baseline_info["mbps"] > args.target_mbps:
         warnings.append(
@@ -368,10 +432,12 @@ def run_bench(args):
     for level, grain_path in plan[1:]:
         encode_to(lambda out, lv=level: build_command(
             args.input, out, args.crf, args.preset, gop, lv,
-            args.grain_denoise, start=args.start, duration=args.duration),
-            grain_path, args.overwrite)
+            args.grain_denoise, start=args.start, duration=args.duration,
+            color=input_color), grain_path, args.overwrite)
         info = measure_output(grain_path)
         saved, percent = compare(baseline_info["bytes"], info["bytes"])
+        warnings.extend(color_warnings(f"film-grain={level}", input_color,
+                                       info["color"]))
         if args.target_mbps is not None and info["mbps"] is not None \
                 and info["mbps"] > args.target_mbps:
             warnings.append(
@@ -386,6 +452,7 @@ def run_bench(args):
 
     result = {
         "input": args.input,
+        "input_color": input_color,
         "fps": float(fps),
         "gop_frames": gop,
         "segment_seconds": args.segment_seconds,
@@ -405,7 +472,7 @@ def run_bench(args):
         only = entries[0]
         result["grain"] = only["grain"]
         result["grain_synthesis"] = {
-            k: only[k] for k in ("path", "bytes", "duration_s", "mbps")
+            k: only[k] for k in ("path", "bytes", "duration_s", "mbps", "color")
         }
         result["bytes_saved"] = only["bytes_saved"]
         result["percent_saved"] = only["percent_saved"]
@@ -430,6 +497,7 @@ def print_report(result):
         if result.get("duration_seconds") is not None:
             parts.append(f"duration={result['duration_seconds']:g}s")
         print(f"sample:           {', '.join(parts)}")
+    print(f"input color:      {format_color(result['input_color'])}")
     if "sweep" in result:
         print(f"grain-denoise:    {result['grain_denoise']}")
         print(f"\n{'level':<10} {'bytes':>10} {'Mbps':>8} {'saved':>12} {'%':>8}  path")
@@ -440,15 +508,26 @@ def print_report(result):
             mbps = "n/a" if row["mbps"] is None else f"{row['mbps']:.3f}"
             print(f"{row['grain']:<10} {row['bytes']:>10} {mbps:>8} "
                   f"{row['bytes_saved']:>+12} {row['percent_saved']:>+7.2f}%  {row['path']}")
+        out_colors = [("baseline", base["color"])] + [
+            (f"grain={row['grain']}", row["color"]) for row in result["sweep"]
+        ]
+        unique_colors = {format_color(c) for _, c in out_colors}
+        if len(unique_colors) == 1:
+            print(f"output color:     {next(iter(unique_colors))}")
+        else:
+            for lbl, c in out_colors:
+                print(f"color ({lbl}): {format_color(c)}")
         print()
     else:
         print(f"baseline:         {result['baseline']['bytes']} bytes  "
               f"{_fmt_bitrate(result['baseline'])}  "
               f"({result['baseline']['path']})")
+        print(f"  color:          {format_color(result['baseline']['color'])}")
         print(f"film-grain={result['grain']} (denoise={result['grain_denoise']}): "
               f"{result['grain_synthesis']['bytes']} bytes  "
               f"{_fmt_bitrate(result['grain_synthesis'])}  "
               f"({result['grain_synthesis']['path']})")
+        print(f"  color:          {format_color(result['grain_synthesis']['color'])}")
         print(f"saved:            {result['bytes_saved']} bytes "
               f"({result['percent_saved']:.2f}%)")
     print(result["note"])
