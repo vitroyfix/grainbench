@@ -19,6 +19,7 @@ Exit status: 0 clean, 1 problems found, 2 unparseable input or usage error.
 
 import argparse
 import json
+import math
 import os
 import re
 import struct
@@ -340,7 +341,7 @@ def load_init(path, max_bytes=MAX_FILE_BYTES):
         if not result["timescales"]:
             raise ParseError("no moov/mdhd timescale in init segment")
         return result
-    except (ParseError, OSError, struct.error) as exc:
+    except Exception as exc:
         raise SegmentError(path, exc) from exc
 
 
@@ -435,6 +436,9 @@ def parse_playlist(path):
     init_uri, entries, pending = None, [], None
     for line in lines:
         line = line.strip()
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            raise ParseError(
+                "master playlist; pass a media playlist with #EXTINF segments")
         if line.startswith("#EXT-X-MAP:"):
             m = re.search(r'URI="([^"]+)"', line)
             if m:
@@ -444,6 +448,8 @@ def parse_playlist(path):
                 pending = float(line[8:].split(",", 1)[0])
             except ValueError:
                 raise ParseError(f"bad EXTINF line: {line[:60]}")
+            if not (math.isfinite(pending) and pending > 0):
+                raise ParseError(f"EXTINF duration must be > 0: {line[:60]}")
         elif line and not line.startswith("#"):
             if pending is None:
                 raise ParseError(f"segment {line[:60]} has no EXTINF")
@@ -519,8 +525,20 @@ def short_message(exc):
     return text
 
 
+def validate_args(args):
+    if not (math.isfinite(args.target) and args.target > 0):
+        raise ParseError(f"--target {args.target} must be greater than 0")
+    if not (math.isfinite(args.tolerance) and args.tolerance >= 0):
+        raise ParseError(f"--tolerance {args.tolerance} must be >= 0")
+    if args.timescale is not None and args.timescale <= 0:
+        raise ParseError(f"--timescale {args.timescale} must be > 0")
+    if args.max_bytes <= 0:
+        raise ParseError(f"--max-bytes {args.max_bytes} must be > 0")
+
+
 def run(args):
-    """Returns (exit_code, output_text_lines_printer)."""
+    """Returns (results, problems, notes)."""
+    validate_args(args)
     notes = []
     targets = None
     paths = list(args.segments)
