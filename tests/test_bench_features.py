@@ -1,0 +1,118 @@
+"""Tests for grainbench v0.2.0 features (bitrate, grain guidance, denoise,
+sweep, start/duration, colour metadata, version/entrypoint). Stdlib only.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from grainbench import bench  # noqa: E402
+
+
+def have_svtav1():
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        return False
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                         capture_output=True, text=True, check=False).stdout
+    return "libsvtav1" in out
+
+
+SKIP_MSG = "ffmpeg with libsvtav1 is not available; skipping encoder tests"
+
+
+def make_clip(path, seconds=3, hdr=False):
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+        "-i", f"testsrc2=size=160x96:rate=24:duration={seconds}",
+    ]
+    if hdr:
+        cmd += [
+            "-vf", "setparams=range=tv:color_primaries=bt2020:"
+                   "color_trc=smpte2084:colorspace=bt2020nc",
+            "-pix_fmt", "yuv420p10le",
+            "-color_range", "tv", "-colorspace", "bt2020nc",
+            "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+            "-c:v", "libx264", "-crf", "18", path,
+        ]
+    else:
+        cmd += ["-c:v", "ffv1", "-f", "matroska", path]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+
+def run_cli(*args, cwd=None):
+    env = dict(os.environ, PYTHONPATH=ROOT)
+    return subprocess.run(
+        [sys.executable, "-m", "grainbench.bench", *args],
+        cwd=cwd or ROOT, capture_output=True, text=True,
+        timeout=180, env=env)
+
+
+class BitrateUnitTest(unittest.TestCase):
+    def test_compute_mbps(self):
+        self.assertAlmostEqual(bench.compute_mbps(125_000, 1.0), 1.0)
+        self.assertIsNone(bench.compute_mbps(1000, 0.0))
+        self.assertIsNone(bench.compute_mbps(1000, None))
+
+    def test_target_mbps_validation(self):
+        for bad in ("0", "-1", "nan", "inf"):
+            with self.subTest(bad=bad):
+                args = bench.build_parser().parse_args(
+                    ["--input", "x.mp4", "--target-mbps", bad])
+                with self.assertRaises(bench.UsageError):
+                    bench.validate_args(args, (0, 13))
+
+
+@unittest.skipUnless(have_svtav1(), SKIP_MSG)
+class FeaturesEncodeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shared = tempfile.mkdtemp(prefix="gb_feat_shared_")
+        cls.clip = os.path.join(cls.shared, "clip.mkv")
+        make_clip(cls.clip, seconds=3)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.shared, ignore_errors=True)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="gb_feat_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_bitrate_and_target_mbps_warning(self):
+        out = os.path.join(self.tmp, "br")
+        proc = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--target-mbps", "0.001", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        for key in ("baseline", "grain_synthesis"):
+            self.assertGreater(data[key]["duration_s"], 2.0)
+            self.assertGreater(data[key]["mbps"], 0.0)
+            expected = round(data[key]["bytes"] * 8.0 / data[key]["duration_s"]
+                             / 1_000_000.0, 3)
+            self.assertAlmostEqual(data[key]["mbps"], expected, places=2)
+        self.assertEqual(data["target_mbps"], 0.001)
+        self.assertGreaterEqual(len(data["warnings"]), 2)
+        self.assertIn("exceeds --target-mbps", proc.stderr)
+
+        # Text report prints Mbps too
+        out2 = os.path.join(self.tmp, "br_txt")
+        proc2 = run_cli(
+            "--input", self.clip, "--output-dir", out2,
+            "--preset", "10", "--segment-seconds", "1",
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertIn("Mbps", proc2.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

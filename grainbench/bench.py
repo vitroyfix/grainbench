@@ -97,6 +97,10 @@ def validate_args(args, preset_range):
     if not (math.isfinite(args.segment_seconds) and args.segment_seconds > 0):
         raise UsageError(
             f"--segment-seconds {args.segment_seconds} must be greater than 0")
+    if args.target_mbps is not None and not (
+            math.isfinite(args.target_mbps) and args.target_mbps > 0):
+        raise UsageError(
+            f"--target-mbps {args.target_mbps} must be greater than 0")
 
 
 def probe_path(path):
@@ -208,6 +212,55 @@ def encode_to(build, dst, overwrite):
             os.remove(tmp)
 
 
+def probe_duration(path):
+    """Return duration of `path` in seconds via ffprobe, or None."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=duration:format=duration", "-of", "json",
+         "-i", probe_path(path)],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0:
+        raise BenchError(
+            f"ffprobe failed on {path}: {stderr_tail(proc.stderr)}")
+    data = json.loads(proc.stdout)
+    candidates = []
+    streams = data.get("streams", [])
+    if streams:
+        candidates.append(streams[0].get("duration"))
+    candidates.append(data.get("format", {}).get("duration"))
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val) and val > 0:
+            return val
+    return None
+
+
+def compute_mbps(size_bytes, duration_s):
+    """Average bitrate in megabits per second (10^6 bits/s), or None."""
+    if not duration_s or duration_s <= 0:
+        return None
+    return size_bytes * 8.0 / duration_s / 1_000_000.0
+
+
+def measure_output(path):
+    """Collect byte size, duration and average Mbps for an encoded output."""
+    size_bytes = os.path.getsize(path)
+    duration_s = probe_duration(path)
+    mbps = compute_mbps(size_bytes, duration_s)
+    return {
+        "path": path,
+        "bytes": size_bytes,
+        "duration_s": round(duration_s, 3) if duration_s is not None else None,
+        "mbps": round(mbps, 3) if mbps is not None else None,
+    }
+
+
 def compare(baseline_bytes, grain_bytes):
     saved = baseline_bytes - grain_bytes
     percent = (saved / baseline_bytes * 100.0) if baseline_bytes else 0.0
@@ -248,9 +301,17 @@ def run_bench(args):
                                         gop, args.grain), grain_path,
               args.overwrite)
 
-    baseline_bytes = os.path.getsize(baseline_path)
-    grain_bytes = os.path.getsize(grain_path)
-    saved, percent = compare(baseline_bytes, grain_bytes)
+    baseline_info = measure_output(baseline_path)
+    grain_info = measure_output(grain_path)
+    saved, percent = compare(baseline_info["bytes"], grain_info["bytes"])
+    warnings = []
+    if args.target_mbps is not None:
+        for label, info in (("baseline", baseline_info),
+                            (f"film-grain={args.grain}", grain_info)):
+            if info["mbps"] is not None and info["mbps"] > args.target_mbps:
+                warnings.append(
+                    f"warning: {label} bitrate {info['mbps']:.3f} Mbps "
+                    f"exceeds --target-mbps {args.target_mbps:g}")
     return {
         "input": args.input,
         "fps": float(fps),
@@ -259,12 +320,20 @@ def run_bench(args):
         "crf": args.crf,
         "preset": args.preset,
         "grain": args.grain,
-        "baseline": {"path": baseline_path, "bytes": baseline_bytes},
-        "grain_synthesis": {"path": grain_path, "bytes": grain_bytes},
+        "target_mbps": args.target_mbps,
+        "baseline": baseline_info,
+        "grain_synthesis": grain_info,
         "bytes_saved": saved,
         "percent_saved": round(percent, 2),
+        "warnings": warnings,
         "note": QUALITY_NOTE,
     }
+
+
+def _fmt_bitrate(info):
+    if info.get("mbps") is None:
+        return "n/a"
+    return f"{info['mbps']:.3f} Mbps"
 
 
 def print_report(result):
@@ -273,9 +342,11 @@ def print_report(result):
           f"({result['segment_seconds']} s segments)")
     print(f"crf / preset:     {result['crf']} / {result['preset']}")
     print(f"baseline:         {result['baseline']['bytes']} bytes  "
+          f"{_fmt_bitrate(result['baseline'])}  "
           f"({result['baseline']['path']})")
     print(f"film-grain={result['grain']}:    "
           f"{result['grain_synthesis']['bytes']} bytes  "
+          f"{_fmt_bitrate(result['grain_synthesis'])}  "
           f"({result['grain_synthesis']['path']})")
     print(f"saved:            {result['bytes_saved']} bytes "
           f"({result['percent_saved']:.2f}%)")
@@ -305,6 +376,9 @@ def build_parser():
                    default=DEFAULT_SEGMENT_SECONDS,
                    help=f"target segment length; GOP = fps x this "
                         f"(default {DEFAULT_SEGMENT_SECONDS})")
+    p.add_argument("--target-mbps", type=float, default=None,
+                   help="warn (do not fail) when an encode exceeds this "
+                        "average bitrate in Mbps")
     p.add_argument("--overwrite", action="store_true",
                    help="replace existing output files (v0.1.0 always did)")
     p.add_argument("--json", action="store_true",
@@ -325,6 +399,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130
+    for warning in result.get("warnings", []):
+        print(warning, file=sys.stderr)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
