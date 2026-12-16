@@ -120,10 +120,31 @@ class BitrateUnitTest(unittest.TestCase):
             "color_transfer": "smpte2084",
         }
         self.assertEqual(bench.color_warnings("baseline", hdr, dict(hdr)), [])
+        # Losing a known HDR tag warns
         dropped = dict(hdr, color_transfer="unknown")
         warns = bench.color_warnings("baseline", hdr, dropped)
         self.assertEqual(len(warns), 1)
         self.assertIn("color_transfer smpte2084 -> unknown", warns[0])
+        # Changing a known HDR tag to a different value warns
+        changed = dict(hdr, color_primaries="bt709", color_space="bt709")
+        warns2 = bench.color_warnings("baseline", hdr, changed)
+        self.assertEqual(len(warns2), 1)
+        self.assertIn("color_primaries bt2020 -> bt709", warns2[0])
+        self.assertIn("color_space bt2020nc -> bt709", warns2[0])
+        # Untagged input (unknown tags + yuv420p -> yuv420p10le) produces no warning
+        untagged = {
+            "pix_fmt": "yuv420p",
+            "color_range": "unknown",
+            "color_space": "unknown",
+            "color_primaries": "unknown",
+            "color_transfer": "unknown",
+        }
+        out_untagged = dict(untagged, pix_fmt="yuv420p10le", color_range="tv")
+        self.assertEqual(
+            bench.color_warnings("baseline", untagged, out_untagged), [])
+        # Unexpected pix_fmt loss (e.g. 4:2:2 -> 4:2:0) still warns
+        src_422 = dict(hdr, pix_fmt="yuv422p10le")
+        self.assertTrue(bench.color_warnings("baseline", src_422, hdr))
         cmd = bench.build_command("in.mp4", "out.mp4", 32, 8, 96, None, color=hdr)
         self.assertIn("-color_primaries", cmd)
         self.assertIn("bt2020", cmd)
@@ -294,6 +315,28 @@ class FeaturesEncodeTest(unittest.TestCase):
         self.assertEqual(data["baseline"]["color"], expected)
         self.assertEqual(data["grain_synthesis"]["color"], expected)
         self.assertEqual(data["warnings"], [])
+
+    def test_untagged_input_emits_no_color_warning(self):
+        out = os.path.join(self.tmp, "untagged")
+        proc = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--duration", "1", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["warnings"], [])
+        self.assertNotIn("warning:", proc.stderr)
+
+        # Text report prints yuv420p -> yuv420p10le as an informational line
+        proc_txt = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--duration", "1", "--overwrite",
+        )
+        self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+        self.assertNotIn("warning:", proc_txt.stderr)
+        self.assertIn("yuv420p -> yuv420p10le", proc_txt.stdout)
 
 
 if __name__ == "__main__":

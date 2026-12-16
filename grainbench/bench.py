@@ -339,15 +339,21 @@ def probe_color(path):
 
 
 def color_warnings(label, input_color, output_color):
-    """Warn if any colour metadata field on the output differs from input."""
+    """Warn if a known input colour tag is lost or changed on the output.
+
+    Unknown input tags do not trigger warnings, and the intended 8-bit to
+    10-bit conversion (yuv420p -> yuv420p10le) is informational only.
+    """
     diffs = []
     for field in COLOR_FIELDS:
         src_val = input_color.get(field, "unknown")
         dst_val = output_color.get(field, "unknown")
+        if src_val == "unknown":
+            continue
+        if field == "pix_fmt" and src_val == "yuv420p" and dst_val == PIX_FMT:
+            continue
         if src_val != dst_val:
-            note = (" (expected 10-bit encode)"
-                    if field == "pix_fmt" and dst_val == PIX_FMT else "")
-            diffs.append(f"{field} {src_val} -> {dst_val}{note}")
+            diffs.append(f"{field} {src_val} -> {dst_val}")
     if not diffs:
         return []
     return [f"warning: {label} colour metadata differs from input: "
@@ -503,6 +509,9 @@ def print_report(result):
             parts.append(f"duration={result['duration_seconds']:g}s")
         print(f"sample:           {', '.join(parts)}")
     print(f"input color:      {format_color(result['input_color'])}")
+    if (result["input_color"].get("pix_fmt") == "yuv420p"
+            and result["baseline"]["color"].get("pix_fmt") == PIX_FMT):
+        print(f"pixel format:     yuv420p -> {PIX_FMT} (10-bit encode)")
     if "sweep" in result:
         print(f"grain-denoise:    {result['grain_denoise']}")
         print(f"\n{'level':<10} {'bytes':>10} {'Mbps':>8} {'saved':>12} {'%':>8}  path")
