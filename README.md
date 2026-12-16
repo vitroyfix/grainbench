@@ -44,7 +44,7 @@ grainbench --input VIDEO [--output-dir DIR] [--crf N] [--preset N]
 ```
 
 - Two encodes, both `-pix_fmt yuv420p10le`: a baseline, and one with `-svtav1-params film-grain=<N>:film-grain-denoise=1`.
-- fps is detected with ffprobe; GOP = fps x `--segment-seconds`, with `scd=0` so keyframes stay segment-aligned.
+- fps is detected with ffprobe; GOP = fps x `--segment-seconds`, which keeps keyframes segment-aligned (SVT-AV1 does not insert keyframes at scene changes regardless of `scd`; `scd=0` is kept as harmless).
 - Defaults: `--crf 32`, `--preset 8`, `--grain 8`, `--segment-seconds 4`. The output directory defaults to the `GRAINBENCH_OUT` environment variable, then the current directory.
 - VMAF is deliberately not computed: it misleads on grain synthesis. Judge quality by visual A/B at matched bitrate.
 
