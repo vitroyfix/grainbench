@@ -33,5 +33,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - name: Run tests (encoder tests skip if libsvtav1 is missing)
-        run: python3 -m unittest discover -s tests -v
+      - name: Verify ffmpeg and SVT-AV1 encoder
+        run: |
+          ffmpeg -version | head -n 1
+          ffmpeg -hide_banner -encoders | grep svtav1
+          dpkg-query -W -f='${Package} ${Version}\n' 'libsvtav1*' || true
+          ffmpeg -hide_banner -f lavfi -i color=c=black:s=64x64:d=0.04 -c:v libsvtav1 -f null - 2>&1 | grep -i 'SVT \[version\]' || true
+      - name: Run tests
+        run: python3 -W error -m unittest discover -s tests -v
