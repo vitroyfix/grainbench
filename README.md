@@ -73,6 +73,7 @@ input:            fixtures/out/grainy.mp4
 fps / GOP:        24.000 / 96 frames (4 s segments)
 crf / preset:     32 / 8
 input color:      yuv420p / unknown / unknown / unknown / unknown
+pixel format:     yuv420p -> yuv420p10le (10-bit encode)
 grain-denoise:    1
 
 level           bytes     Mbps        saved        %  path
@@ -85,7 +86,7 @@ output color:     yuv420p10le / tv / unknown / unknown / unknown
 Note: VMAF is not computed because it misleads on grain synthesis. Judge quality by visual A/B at matched bitrate.
 ```
 
-Because this synthetic clip is `testsrc2` plus uniform digital noise (not real film grain), savings are small or negative. It verifies the tooling, not real-world film savings. Notice also that `grainbench` warned on stderr about `pix_fmt` changing `yuv420p -> yuv420p10le` (expected 10-bit encode) and `color_range` changing `unknown -> tv`.
+Because this synthetic clip is `testsrc2` plus uniform digital noise (not real film grain), savings are small or negative. It verifies the tooling, not real-world film savings. Because the input colour tags are `unknown` and `yuv420p -> yuv420p10le` is the intended 10-bit encode, no colour warning is emitted.
 
 #### Real example: colour metadata check on an HDR10-tagged clip
 

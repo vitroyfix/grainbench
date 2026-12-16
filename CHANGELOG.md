@@ -23,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Overwrite protection (`grainbench`):** `grainbench` now refuses to overwrite existing output files by default (exit status `2`, checking every planned output before any encode begins); add --overwrite to re-run an identical v0.1.0 command.
+- **Text report format (`grainbench`):** the text report now includes average bitrate (`Mbps`) and colour metadata lines (with an informational `pixel format:` line for `yuv420p -> yuv420p10le`), and the grain summary line now reads `film-grain=N (denoise=D):`. Scripts should use `--json` for stable parsing.
 - **Numeric validation (`grainbench` & `cmafcheck`):** out-of-range options are now rejected up front with a one-line error and exit status `2` (`--crf` 0–63, `--grain` / `--grain-sweep` 0–50, `--preset` from the installed encoder or 0–13 fallback, `--segment-seconds > 0`, `--target-mbps > 0`, `--start >= 0`, `--duration > 0`; `cmafcheck` `--target > 0`, `--tolerance >= 0`, `--timescale > 0`, `--max-bytes > 0`).
 - **Muxed segments (`cmafcheck`):** defaults to the first video track (`vide`) instead of whichever `traf` appeared first, prints the checked track ID, and warns when multiple tracks are present.
 
