@@ -27,6 +27,7 @@ PIX_FMT = "yuv420p10le"
 DEFAULT_CRF = 32
 DEFAULT_PRESET = 8
 DEFAULT_GRAIN = 8
+DEFAULT_GRAIN_DENOISE = 1
 DEFAULT_SEGMENT_SECONDS = 4
 CRF_RANGE = (0, 63)
 GRAIN_RANGE = (0, 50)
@@ -139,7 +140,8 @@ def compute_gop(fps, segment_seconds):
     return max(1, round(float(fps) * segment_seconds))
 
 
-def build_command(src, dst, crf, preset, gop, grain):
+def build_command(src, dst, crf, preset, gop, grain,
+                  grain_denoise=DEFAULT_GRAIN_DENOISE):
     """Build the ffmpeg command. grain=None gives the baseline encode.
 
     `scd=0` is kept as harmless: SVT-AV1 does not insert keyframes at scene
@@ -147,7 +149,7 @@ def build_command(src, dst, crf, preset, gop, grain):
     """
     params = [f"keyint={gop}", "scd=0"]
     if grain is not None:
-        params += [f"film-grain={grain}", "film-grain-denoise=1"]
+        params += [f"film-grain={grain}", f"film-grain-denoise={grain_denoise}"]
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-i", probe_path(src),
@@ -310,8 +312,8 @@ def run_bench(args):
                                         gop, None), baseline_path,
               args.overwrite)
     encode_to(lambda out: build_command(args.input, out, args.crf, args.preset,
-                                        gop, args.grain), grain_path,
-              args.overwrite)
+                                        gop, args.grain, args.grain_denoise),
+              grain_path, args.overwrite)
 
     baseline_info = measure_output(baseline_path)
     grain_info = measure_output(grain_path)
@@ -332,6 +334,7 @@ def run_bench(args):
         "crf": args.crf,
         "preset": args.preset,
         "grain": args.grain,
+        "grain_denoise": args.grain_denoise,
         "target_mbps": args.target_mbps,
         "baseline": baseline_info,
         "grain_synthesis": grain_info,
@@ -356,7 +359,7 @@ def print_report(result):
     print(f"baseline:         {result['baseline']['bytes']} bytes  "
           f"{_fmt_bitrate(result['baseline'])}  "
           f"({result['baseline']['path']})")
-    print(f"film-grain={result['grain']}:    "
+    print(f"film-grain={result['grain']} (denoise={result['grain_denoise']}): "
           f"{result['grain_synthesis']['bytes']} bytes  "
           f"{_fmt_bitrate(result['grain_synthesis'])}  "
           f"({result['grain_synthesis']['path']})")
@@ -387,6 +390,11 @@ def build_parser():
         help=f"film-grain level, 0-50 (default {DEFAULT_GRAIN}; "
              "guidance: ~8 for live action with normal grain, ~10-15 for "
              "noisier sources, lower for 2D animation; levels >15 warn)")
+    p.add_argument(
+        "--grain-denoise", type=int, choices=(0, 1),
+        default=DEFAULT_GRAIN_DENOISE,
+        help=f"SVT-AV1 film-grain-denoise flag, 0 or 1 "
+             f"(default {DEFAULT_GRAIN_DENOISE})")
     p.add_argument("--segment-seconds", type=float,
                    default=DEFAULT_SEGMENT_SECONDS,
                    help=f"target segment length; GOP = fps x this "

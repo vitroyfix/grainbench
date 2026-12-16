@@ -78,6 +78,14 @@ class BitrateUnitTest(unittest.TestCase):
         self.assertIn("noise stacking", warns[0])
         self.assertIn("waxy faces", warns[0])
 
+    def test_grain_denoise_command_flag(self):
+        cmd0 = bench.build_command("in.mp4", "out.mp4", 32, 8, 96, 8, 0)
+        self.assertTrue(any("film-grain=8:film-grain-denoise=0" in x for x in cmd0))
+        cmd1 = bench.build_command("in.mp4", "out.mp4", 32, 8, 96, 8, 1)
+        self.assertTrue(any("film-grain=8:film-grain-denoise=1" in x for x in cmd1))
+        cmd_base = bench.build_command("in.mp4", "out.mp4", 32, 8, 96, None, 0)
+        self.assertFalse(any("film-grain" in x for x in cmd_base))
+
 
 @unittest.skipUnless(have_svtav1(), SKIP_MSG)
 class FeaturesEncodeTest(unittest.TestCase):
@@ -136,6 +144,19 @@ class FeaturesEncodeTest(unittest.TestCase):
         self.assertIn("noise stacking", proc.stderr)
         self.assertIn("waxy faces", proc.stderr)
         self.assertTrue(any("waxy faces" in w for w in data["warnings"]))
+
+    def test_grain_denoise_zero_cli(self):
+        out = os.path.join(self.tmp, "dn0")
+        proc = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--grain-denoise", "0", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["grain_denoise"], 0)
+        bad = run_cli("--input", self.clip, "--grain-denoise", "2")
+        self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":
