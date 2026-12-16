@@ -97,6 +97,20 @@ class BitrateUnitTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("not allowed with argument", proc.stderr)
 
+    def test_start_and_duration_validation(self):
+        for extra in (["--start", "-1"], ["--start", "nan"],
+                      ["--duration", "-2"], ["--duration", "0"],
+                      ["--duration", "inf"]):
+            with self.subTest(extra=extra):
+                args = bench.build_parser().parse_args(
+                    ["--input", "x.mp4", *extra])
+                with self.assertRaises(bench.UsageError):
+                    bench.validate_args(args, (0, 13))
+        cmd = bench.build_command("in.mp4", "out.mp4", 32, 8, 96, None,
+                                  start=1.5, duration=2.0)
+        self.assertLess(cmd.index("-ss"), cmd.index("-i"))
+        self.assertGreater(cmd.index("-t"), cmd.index("-i"))
+
 
 @unittest.skipUnless(have_svtav1(), SKIP_MSG)
 class FeaturesEncodeTest(unittest.TestCase):
@@ -212,6 +226,20 @@ class FeaturesEncodeTest(unittest.TestCase):
         self.assertIn("level", proc2.stdout)
         self.assertIn("baseline", proc2.stdout)
         self.assertIn("Mbps", proc2.stdout)
+
+    def test_start_and_duration_slice(self):
+        out = os.path.join(self.tmp, "slice")
+        proc = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--start", "1", "--duration", "1", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["start_seconds"], 1.0)
+        self.assertEqual(data["duration_seconds"], 1.0)
+        self.assertAlmostEqual(data["baseline"]["duration_s"], 1.0, delta=0.15)
+        self.assertAlmostEqual(data["grain_synthesis"]["duration_s"], 1.0, delta=0.15)
 
 
 if __name__ == "__main__":

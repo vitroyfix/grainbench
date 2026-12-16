@@ -134,6 +134,12 @@ def validate_args(args, preset_range):
             math.isfinite(args.target_mbps) and args.target_mbps > 0):
         raise UsageError(
             f"--target-mbps {args.target_mbps} must be greater than 0")
+    if args.start is not None and not (
+            math.isfinite(args.start) and args.start >= 0):
+        raise UsageError(f"--start {args.start} must be >= 0")
+    if args.duration is not None and not (
+            math.isfinite(args.duration) and args.duration > 0):
+        raise UsageError(f"--duration {args.duration} must be greater than 0")
 
 
 def probe_path(path):
@@ -172,7 +178,8 @@ def compute_gop(fps, segment_seconds):
 
 
 def build_command(src, dst, crf, preset, gop, grain,
-                  grain_denoise=DEFAULT_GRAIN_DENOISE):
+                  grain_denoise=DEFAULT_GRAIN_DENOISE,
+                  start=None, duration=None):
     """Build the ffmpeg command. grain=None gives the baseline encode.
 
     `scd=0` is kept as harmless: SVT-AV1 does not insert keyframes at scene
@@ -181,15 +188,20 @@ def build_command(src, dst, crf, preset, gop, grain,
     params = [f"keyint={gop}", "scd=0"]
     if grain is not None:
         params += [f"film-grain={grain}", f"film-grain-denoise={grain_denoise}"]
-    return [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-i", probe_path(src),
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if start is not None:
+        cmd += ["-ss", f"{start:g}"]
+    cmd += ["-i", probe_path(src)]
+    if duration is not None:
+        cmd += ["-t", f"{duration:g}"]
+    cmd += [
         "-map", "0:v:0", "-an",
         "-c:v", ENCODER, "-crf", str(crf), "-preset", str(preset),
         "-g", str(gop), "-pix_fmt", PIX_FMT,
         "-svtav1-params", ":".join(params),
         "-f", "mp4", probe_path(dst),
     ]
+    return cmd
 
 
 def plan_outputs(args, levels):
@@ -340,7 +352,8 @@ def run_bench(args):
     gop = compute_gop(fps, args.segment_seconds)
 
     encode_to(lambda out: build_command(args.input, out, args.crf, args.preset,
-                                        gop, None), baseline_path,
+                                        gop, None, start=args.start,
+                                        duration=args.duration), baseline_path,
               args.overwrite)
     baseline_info = measure_output(baseline_path)
 
@@ -355,7 +368,8 @@ def run_bench(args):
     for level, grain_path in plan[1:]:
         encode_to(lambda out, lv=level: build_command(
             args.input, out, args.crf, args.preset, gop, lv,
-            args.grain_denoise), grain_path, args.overwrite)
+            args.grain_denoise, start=args.start, duration=args.duration),
+            grain_path, args.overwrite)
         info = measure_output(grain_path)
         saved, percent = compare(baseline_info["bytes"], info["bytes"])
         if args.target_mbps is not None and info["mbps"] is not None \
@@ -378,6 +392,8 @@ def run_bench(args):
         "crf": args.crf,
         "preset": args.preset,
         "grain_denoise": args.grain_denoise,
+        "start_seconds": args.start,
+        "duration_seconds": args.duration,
         "target_mbps": args.target_mbps,
         "baseline": baseline_info,
         "warnings": warnings,
@@ -407,6 +423,13 @@ def print_report(result):
     print(f"fps / GOP:        {result['fps']:.3f} / {result['gop_frames']} frames "
           f"({result['segment_seconds']} s segments)")
     print(f"crf / preset:     {result['crf']} / {result['preset']}")
+    if result.get("start_seconds") is not None or result.get("duration_seconds") is not None:
+        parts = []
+        if result.get("start_seconds") is not None:
+            parts.append(f"start={result['start_seconds']:g}s")
+        if result.get("duration_seconds") is not None:
+            parts.append(f"duration={result['duration_seconds']:g}s")
+        print(f"sample:           {', '.join(parts)}")
     if "sweep" in result:
         print(f"grain-denoise:    {result['grain_denoise']}")
         print(f"\n{'level':<10} {'bytes':>10} {'Mbps':>8} {'saved':>12} {'%':>8}  path")
@@ -467,6 +490,10 @@ def build_parser():
                    default=DEFAULT_SEGMENT_SECONDS,
                    help=f"target segment length; GOP = fps x this "
                         f"(default {DEFAULT_SEGMENT_SECONDS})")
+    p.add_argument("--start", type=float, default=None,
+                   help="start offset in seconds (>= 0) to sample a long file")
+    p.add_argument("--duration", type=float, default=None,
+                   help="sample duration in seconds (> 0) to encode")
     p.add_argument("--target-mbps", type=float, default=None,
                    help="warn (do not fail) when an encode exceeds this "
                         "average bitrate in Mbps")
