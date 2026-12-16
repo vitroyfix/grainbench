@@ -8,6 +8,9 @@ fixtures/out/
 # Python
 __pycache__/
 .venv/
+build/
+dist/
+*.egg-info/
 
 # Local assistant config
 .claude/
