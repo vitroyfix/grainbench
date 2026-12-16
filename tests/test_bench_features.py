@@ -86,6 +86,17 @@ class BitrateUnitTest(unittest.TestCase):
         cmd_base = bench.build_command("in.mp4", "out.mp4", 32, 8, 96, None, 0)
         self.assertFalse(any("film-grain" in x for x in cmd_base))
 
+    def test_grain_sweep_parsing_and_mutual_exclusion(self):
+        self.assertEqual(bench.parse_grain_sweep("4,8,12"), [4, 8, 12])
+        self.assertEqual(bench.parse_grain_sweep("0, 15, 50"), [0, 15, 50])
+        for bad in ("", "4,,8", "a,8", "4,4", "4,51", "-1,8"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(bench.UsageError):
+                    bench.parse_grain_sweep(bad)
+        proc = run_cli("--input", "x.mp4", "--grain", "8", "--grain-sweep", "4,8")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not allowed with argument", proc.stderr)
+
 
 @unittest.skipUnless(have_svtav1(), SKIP_MSG)
 class FeaturesEncodeTest(unittest.TestCase):
@@ -157,6 +168,50 @@ class FeaturesEncodeTest(unittest.TestCase):
         self.assertEqual(data["grain_denoise"], 0)
         bad = run_cli("--input", self.clip, "--grain-denoise", "2")
         self.assertEqual(bad.returncode, 2)
+
+    def test_grain_sweep_checks_last_output_before_baseline(self):
+        out = os.path.join(self.tmp, "sweep_blocked")
+        os.makedirs(out)
+        blocker = os.path.join(out, "clip.grain12.mp4")
+        with open(blocker, "wb") as fh:
+            fh.write(b"KEEP")
+        proc = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--grain-sweep", "4,8,12",
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("clip.grain12.mp4", proc.stderr)
+        self.assertIn("--overwrite", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(out, "clip.baseline.mp4")),
+                         "baseline must not be encoded when any sweep file exists")
+
+    def test_grain_sweep_table_and_json(self):
+        out = os.path.join(self.tmp, "sweep_json")
+        proc = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--grain-sweep", "4,8,16", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual([r["grain"] for r in data["sweep"]], [4, 8, 16])
+        self.assertIn("waxy faces", proc.stderr)
+        files = sorted(os.listdir(out))
+        self.assertEqual(
+            files,
+            ["clip.baseline.mp4", "clip.grain16.mp4", "clip.grain4.mp4", "clip.grain8.mp4"],
+        )
+        # Re-run text mode with --overwrite to verify comparison table
+        proc2 = run_cli(
+            "--input", self.clip, "--output-dir", out,
+            "--preset", "10", "--segment-seconds", "1",
+            "--grain-sweep", "4,8", "--overwrite",
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertIn("level", proc2.stdout)
+        self.assertIn("baseline", proc2.stdout)
+        self.assertIn("Mbps", proc2.stdout)
 
 
 if __name__ == "__main__":

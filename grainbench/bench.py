@@ -89,13 +89,44 @@ def check_range(name, value, low, high, source=""):
         raise UsageError(f"{name} {value} is outside {low}-{high}{source}")
 
 
+def parse_grain_sweep(spec):
+    """Parse a comma-separated list of unique grain levels in GRAIN_RANGE."""
+    parts = [p.strip() for p in spec.split(",")]
+    if not parts or any(not p for p in parts):
+        raise UsageError(
+            f"--grain-sweep {spec!r} must be a comma-separated list of integers")
+    levels = []
+    seen = set()
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError:
+            raise UsageError(
+                f"--grain-sweep value {part!r} is not an integer")
+        check_range("--grain-sweep", val, *GRAIN_RANGE)
+        if val in seen:
+            raise UsageError(f"--grain-sweep contains duplicate level {val}")
+        seen.add(val)
+        levels.append(val)
+    return levels
+
+
+def resolve_levels(args):
+    """Return (is_sweep, list_of_grain_levels)."""
+    if args.grain_sweep is not None:
+        return True, parse_grain_sweep(args.grain_sweep)
+    level = DEFAULT_GRAIN if args.grain is None else args.grain
+    check_range("--grain", level, *GRAIN_RANGE)
+    return False, [level]
+
+
 def validate_args(args, preset_range):
     """Reject out-of-range values with a one-line message."""
     check_range("--crf", args.crf, *CRF_RANGE)
     check_range("--preset", args.preset, *preset_range,
                 f" (range reported by the installed {ENCODER})"
                 if preset_range != FALLBACK_PRESET_RANGE else "")
-    check_range("--grain", args.grain, *GRAIN_RANGE)
+    resolve_levels(args)
     if not (math.isfinite(args.segment_seconds) and args.segment_seconds > 0):
         raise UsageError(
             f"--segment-seconds {args.segment_seconds} must be greater than 0")
@@ -161,13 +192,13 @@ def build_command(src, dst, crf, preset, gop, grain,
     ]
 
 
-def plan_outputs(args):
-    """All output paths this run will write, as (label, path) pairs."""
+def plan_outputs(args, levels):
+    """All output paths this run will write, as (level|None, path) pairs."""
     stem = os.path.splitext(os.path.basename(args.input))[0]
-    return [
-        ("baseline", os.path.join(args.output_dir, f"{stem}.baseline.mp4")),
-        ("grain", os.path.join(args.output_dir, f"{stem}.grain{args.grain}.mp4")),
-    ]
+    plan = [(None, os.path.join(args.output_dir, f"{stem}.baseline.mp4"))]
+    for level in levels:
+        plan.append((level, os.path.join(args.output_dir, f"{stem}.grain{level}.mp4")))
+    return plan
 
 
 def check_outputs(paths, overwrite):
@@ -293,17 +324,17 @@ def prepare_output_dir(path):
 def run_bench(args):
     check_tools()
     validate_args(args, detect_preset_range())
+    is_sweep, levels = resolve_levels(args)
     if not os.path.isfile(args.input):
         raise BenchError(f"input not found: {args.input}")
     if os.path.exists(args.output_dir) and not os.path.isdir(args.output_dir):
         raise UsageError(
             f"--output-dir {args.output_dir} exists and is not a directory")
 
-    plan = plan_outputs(args)
+    plan = plan_outputs(args, levels)
     check_outputs([p for _, p in plan], args.overwrite)
     prepare_output_dir(args.output_dir)
     baseline_path = plan[0][1]
-    grain_path = plan[1][1]
 
     fps = detect_fps(args.input)
     gop = compute_gop(fps, args.segment_seconds)
@@ -311,38 +342,58 @@ def run_bench(args):
     encode_to(lambda out: build_command(args.input, out, args.crf, args.preset,
                                         gop, None), baseline_path,
               args.overwrite)
-    encode_to(lambda out: build_command(args.input, out, args.crf, args.preset,
-                                        gop, args.grain, args.grain_denoise),
-              grain_path, args.overwrite)
-
     baseline_info = measure_output(baseline_path)
-    grain_info = measure_output(grain_path)
-    saved, percent = compare(baseline_info["bytes"], grain_info["bytes"])
-    warnings = grain_warnings([args.grain])
-    if args.target_mbps is not None:
-        for label, info in (("baseline", baseline_info),
-                            (f"film-grain={args.grain}", grain_info)):
-            if info["mbps"] is not None and info["mbps"] > args.target_mbps:
-                warnings.append(
-                    f"warning: {label} bitrate {info['mbps']:.3f} Mbps "
-                    f"exceeds --target-mbps {args.target_mbps:g}")
-    return {
+
+    warnings = grain_warnings(levels)
+    if args.target_mbps is not None and baseline_info["mbps"] is not None \
+            and baseline_info["mbps"] > args.target_mbps:
+        warnings.append(
+            f"warning: baseline bitrate {baseline_info['mbps']:.3f} Mbps "
+            f"exceeds --target-mbps {args.target_mbps:g}")
+
+    entries = []
+    for level, grain_path in plan[1:]:
+        encode_to(lambda out, lv=level: build_command(
+            args.input, out, args.crf, args.preset, gop, lv,
+            args.grain_denoise), grain_path, args.overwrite)
+        info = measure_output(grain_path)
+        saved, percent = compare(baseline_info["bytes"], info["bytes"])
+        if args.target_mbps is not None and info["mbps"] is not None \
+                and info["mbps"] > args.target_mbps:
+            warnings.append(
+                f"warning: film-grain={level} bitrate {info['mbps']:.3f} Mbps "
+                f"exceeds --target-mbps {args.target_mbps:g}")
+        entries.append({
+            "grain": level,
+            **info,
+            "bytes_saved": saved,
+            "percent_saved": round(percent, 2),
+        })
+
+    result = {
         "input": args.input,
         "fps": float(fps),
         "gop_frames": gop,
         "segment_seconds": args.segment_seconds,
         "crf": args.crf,
         "preset": args.preset,
-        "grain": args.grain,
         "grain_denoise": args.grain_denoise,
         "target_mbps": args.target_mbps,
         "baseline": baseline_info,
-        "grain_synthesis": grain_info,
-        "bytes_saved": saved,
-        "percent_saved": round(percent, 2),
         "warnings": warnings,
         "note": QUALITY_NOTE,
     }
+    if is_sweep:
+        result["sweep"] = entries
+    else:
+        only = entries[0]
+        result["grain"] = only["grain"]
+        result["grain_synthesis"] = {
+            k: only[k] for k in ("path", "bytes", "duration_s", "mbps")
+        }
+        result["bytes_saved"] = only["bytes_saved"]
+        result["percent_saved"] = only["percent_saved"]
+    return result
 
 
 def _fmt_bitrate(info):
@@ -356,15 +407,27 @@ def print_report(result):
     print(f"fps / GOP:        {result['fps']:.3f} / {result['gop_frames']} frames "
           f"({result['segment_seconds']} s segments)")
     print(f"crf / preset:     {result['crf']} / {result['preset']}")
-    print(f"baseline:         {result['baseline']['bytes']} bytes  "
-          f"{_fmt_bitrate(result['baseline'])}  "
-          f"({result['baseline']['path']})")
-    print(f"film-grain={result['grain']} (denoise={result['grain_denoise']}): "
-          f"{result['grain_synthesis']['bytes']} bytes  "
-          f"{_fmt_bitrate(result['grain_synthesis'])}  "
-          f"({result['grain_synthesis']['path']})")
-    print(f"saved:            {result['bytes_saved']} bytes "
-          f"({result['percent_saved']:.2f}%)")
+    if "sweep" in result:
+        print(f"grain-denoise:    {result['grain_denoise']}")
+        print(f"\n{'level':<10} {'bytes':>10} {'Mbps':>8} {'saved':>12} {'%':>8}  path")
+        base = result["baseline"]
+        base_mbps = "n/a" if base["mbps"] is None else f"{base['mbps']:.3f}"
+        print(f"{'baseline':<10} {base['bytes']:>10} {base_mbps:>8} {'-':>12} {'-':>8}  {base['path']}")
+        for row in result["sweep"]:
+            mbps = "n/a" if row["mbps"] is None else f"{row['mbps']:.3f}"
+            print(f"{row['grain']:<10} {row['bytes']:>10} {mbps:>8} "
+                  f"{row['bytes_saved']:>+12} {row['percent_saved']:>+7.2f}%  {row['path']}")
+        print()
+    else:
+        print(f"baseline:         {result['baseline']['bytes']} bytes  "
+              f"{_fmt_bitrate(result['baseline'])}  "
+              f"({result['baseline']['path']})")
+        print(f"film-grain={result['grain']} (denoise={result['grain_denoise']}): "
+              f"{result['grain_synthesis']['bytes']} bytes  "
+              f"{_fmt_bitrate(result['grain_synthesis'])}  "
+              f"({result['grain_synthesis']['path']})")
+        print(f"saved:            {result['bytes_saved']} bytes "
+              f"({result['percent_saved']:.2f}%)")
     print(result["note"])
 
 
@@ -385,11 +448,16 @@ def build_parser():
     p.add_argument("--preset", type=int, default=DEFAULT_PRESET,
                    help=f"SVT-AV1 preset; range is read from the installed "
                         f"encoder (default {DEFAULT_PRESET})")
-    p.add_argument(
-        "--grain", type=int, default=DEFAULT_GRAIN,
+    grain_group = p.add_mutually_exclusive_group()
+    grain_group.add_argument(
+        "--grain", type=int, default=None,
         help=f"film-grain level, 0-50 (default {DEFAULT_GRAIN}; "
              "guidance: ~8 for live action with normal grain, ~10-15 for "
              "noisier sources, lower for 2D animation; levels >15 warn)")
+    grain_group.add_argument(
+        "--grain-sweep", metavar="N,N,...", default=None,
+        help="comma-separated film-grain levels (e.g. 4,8,12): encode the "
+             "baseline once and compare each level (mutually exclusive with --grain)")
     p.add_argument(
         "--grain-denoise", type=int, choices=(0, 1),
         default=DEFAULT_GRAIN_DENOISE,
